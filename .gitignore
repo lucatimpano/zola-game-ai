@@ -1,0 +1,21 @@
+# File richiesti dall'utente
+playerExampleAlpha4.py
+Games4e.ipynb
+es1.py
+
+# Risultati benchmark
+benchmark_results_*.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+env/
+venv/
+ENV/
+
+# IDE e altri file di sistema
+.vscode/
+.idea/
+.DS_Store
