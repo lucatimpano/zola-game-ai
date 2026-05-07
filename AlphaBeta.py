@@ -10,28 +10,36 @@ def evaluate_state(game, state, root_player):
         return 10_000
     if winner == game.opponent(root_player):
         return -10_000
-    if winner is not None:
-        return 0
-
-    # root_player rappresenta la nostra IA, opponent e l'avversario
     opponent = game.opponent(root_player)
+    
     root_count = state.count(root_player)
     opponent_count = state.count(opponent)
 
-    # In Zola le mosse NON catturanti portano i pezzi verso i bordi (livello distanza
-    # crescente) — uno svantaggio strategico. Contiamo SOLO le mosse catturanti come
-    # indicatore di forza posizionale.
+    # Bonus posizionale secondario (somma livelli)
+    root_pos = sum(
+        game.distance_levels[r][c]
+        for r in range(game.size) for c in range(game.size)
+        if state.board[r][c] == root_player
+    )
+    opponent_pos = sum(
+        game.distance_levels[r][c]
+        for r in range(game.size) for c in range(game.size)
+        if state.board[r][c] == opponent
+    )
+
     root_moves = game._actions_for_player(state, root_player)
     opponent_moves = game._actions_for_player(state, opponent)
     
-    # m[2] indica se la mossa e una cattura (True) o uno spostamento (False).
-    # Filtriamo e contiamo solo le catture disponibili per entrambi.
     root_captures = sum(1 for m in root_moves if m[2])
     opponent_captures = sum(1 for m in opponent_moves if m[2])
 
-    # Il numero di pedine e dominante (obiettivo: eliminare tutte le avversarie).
-    # Le catture disponibili pesano come indicatore di posizione offensiva.
-    return 10 * (root_count - opponent_count) + 3 * (root_captures - opponent_captures)
+    # Il conteggio pedine domina sempre (x100), per non sacrificarle MAI.
+    # Posizione e catture sono hint secondari
+    return (
+        100 * (root_count - opponent_count)
+        + 1 * (root_pos - opponent_pos)
+        + 3 * (root_captures - opponent_captures)
+    )
 
 class TimeoutError(Exception):
     pass
@@ -68,10 +76,6 @@ def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, c
     ctx.tick()
 
     key = make_key(state)
-    
-    alpha_orig = alpha
-    beta_orig = beta
-
     tt_best_move = None
 
     if key in ctx.tt:
@@ -82,8 +86,8 @@ def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, c
         # era profonda almeno quanto quella che stiamo effettuando ora.
         if entry["depth"] >= depth:
             if entry["flag"] == "EXACT":
-                if depth >= 2:
-                    print(f"  [TT CUT] Trovato valore EXACT per profondità {depth} (salvati {entry['depth']} livelli di ricerca)")
+                # if depth >= 2:
+                #     print(f"  [TT CUT] Trovato valore EXACT per profondità {depth} (salvati {entry['depth']} livelli di ricerca)")
                 return entry["value"], entry["best_move"]
             elif entry["flag"] == "LOWER":
                 alpha = max(alpha, entry["value"])
@@ -92,9 +96,13 @@ def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, c
             
             # Se i limiti si incrociano, facciamo un taglio immediato
             if alpha >= beta:
-                if depth >= 2:
-                    print(f"  [TT CUT] Taglio Alpha-Beta tramite limiti LOWER/UPPER a profondità {depth}!")
+                # if depth >= 2:
+                #     print(f"  [TT CUT] Taglio Alpha-Beta tramite limiti LOWER/UPPER a profondità {depth}!")
                 return entry["value"], entry["best_move"]
+
+    # Salviamo i limiti reali (dopo che la TT li ha eventualmente ristretti)
+    alpha_post_tt = alpha
+    beta_post_tt = beta
 
     legal_moves = game.actions(state)
 
@@ -115,8 +123,8 @@ def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, c
     legal_moves = sort_moves_by_capture(legal_moves)
 
     if tt_best_move is not None and tt_best_move in legal_moves:
-        if depth >= 2:
-            print(f"  [TT HINT] Metto mossa suggerita {tt_best_move} in cima alle mosse (profondità {depth})")
+        # if depth >= 2:
+        #     print(f"  [TT HINT] Metto mossa suggerita {tt_best_move} in cima alle mosse (profondità {depth})")
         legal_moves.remove(tt_best_move)
         legal_moves.insert(0, tt_best_move)
 
@@ -162,10 +170,10 @@ def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, c
     # 1. Scegliamo la mossa migliore da salvare
     best_move = random.choice(best_moves) if best_moves else None
 
-    # 2. Determiniamo il flag corretto confrontando con i valori iniziali
-    if value <= alpha_orig:
+    # 2. Determiniamo il flag corretto confrontando con i limiti post-TT
+    if value <= alpha_post_tt:
         flag = "UPPER"
-    elif value >= beta_orig:
+    elif value >= beta_post_tt:
         flag = "LOWER"
     else:
         flag = "EXACT"
