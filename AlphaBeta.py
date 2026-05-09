@@ -2,14 +2,40 @@ import math
 import random
 import time
 
+# --- ZOBRIST HASHING INITIALIZATION ---
+# Tabella 3D: [riga][colonna][pezzo]
+ZOBRIST_TABLE = [[[random.getrandbits(64) for _ in range(2)] for _ in range(8)] for _ in range(8)]
+ZOBRIST_TURN = random.getrandbits(64)
 
-def evaluate_state(game, state, root_player):
-    """Valuta lo stato dal punto di vista di root_player."""
+def get_player_idx(piece, root_player):
+    return 0 if piece == root_player else 1
+
+def compute_initial_hash(game, state, root_player):
+    h = 0
+    for r in range(game.size):
+        for c in range(game.size):
+            piece = state.board[r][c]
+            if piece is not None:
+                pidx = get_player_idx(piece, root_player)
+                h ^= ZOBRIST_TABLE[r][c][pidx]
+    if state.to_move != root_player:
+        h ^= ZOBRIST_TURN
+    return h
+# ----------------------------------------
+
+def evaluate_state(game, state, root_player, depth):
+    """Valuta lo stato dal punto di vista di root_player.
+    Implementa la gestione del 'Distance-to-Mate' per risolvere il Paradosso dell'Orizzonte,
+    premiando le vittorie più vicine alla radice della ricerca e ritardando le sconfitte."""
     winner = game.winner(state)
     if winner == root_player:
-        return 10_000
+        # Se vinciamo, più profondità rimanente (depth) c'è, più la vittoria è stata veloce.
+        # Es: depth=4 (1 mossa dalla radice) -> 10.004 > depth=2 (3 mosse dalla radice) -> 10.002
+        return 10_000 + depth  # Vittoria più veloce = punteggio più alto
     if winner == game.opponent(root_player):
-        return -10_000
+        # Se perdiamo, vogliamo massimizzare il punteggio (avvicinarci a 0).
+        # Es: depth=2 (3 mosse) -> -10.002 > depth=4 (1 mossa) -> -10.004. Scegliamo di perdere il più tardi possibile!
+        return -10_000 - depth # Sconfitta più lenta = punteggio 'meno peggio'
     opponent = game.opponent(root_player)
     
     root_count = state.count(root_player)
@@ -33,12 +59,25 @@ def evaluate_state(game, state, root_player):
     root_captures = sum(1 for m in root_moves if m[2])
     opponent_captures = sum(1 for m in opponent_moves if m[2])
 
+    # === DIFESA TATTICA: Calcolo delle pedine "appese" (in pericolo immediato) ===
+    # m[1] è (r2, c2), ovvero la casella di destinazione (corrispondente a una nostra pedina catturata)
+    opponent_captures_targets = set()
+    for m in opponent_moves:
+        if m[2]:
+            opponent_captures_targets.add(m[1])
+            
+    # La hanging_penalty conta quanti dei nostri pezzi l'avversario può catturare immediatamente.
+    # Serve come radar a fine ricerca (depth == 0) per evitare mosse apparentemente vantaggiose
+    # che però espongono i nostri pezzi a catture gratuite nel turno immediatamente successivo.
+    hanging_penalty = len(opponent_captures_targets)
+
     # Il conteggio pedine domina sempre (x100), per non sacrificarle MAI.
-    # Posizione e catture sono hint secondari
+    # Posizione e catture sono hint secondari, mitigati dalla hanging_penalty.
     return (
         100 * (root_count - opponent_count)
         + 1 * (root_pos - opponent_pos)
         + 3 * (root_captures - opponent_captures)
+        - 15 * hanging_penalty  # Penalità calibrata per evitare suicidi posizionali
     )
 
 class TimeoutError(Exception):
@@ -50,11 +89,12 @@ class SearchContext:
     Controlla il tempo solo ogni N nodi (check_interval) invece che a ogni nodo,
     riducendo il costo delle system call a time.time()."""
 
-    def __init__(self, deadline, check_interval=32, tt=None):
+    def __init__(self, deadline, check_interval=32, tt=None, killers=None):
         self.deadline = deadline
         self.check_interval = check_interval
         self.nodes = 0
         self.tt = tt if tt is not None else {}
+        self.killer_moves = killers if killers is not None else {}
 
     def tick(self):
         """Va chiamato a ogni nodo. Controlla il tempo solo ogni check_interval nodi."""
@@ -63,19 +103,34 @@ class SearchContext:
             if time.time() >= self.deadline:
                 raise TimeoutError()
 
+    def record_killer(self, depth, move):
+        """Salva una mossa non catturante che ha causato una potatura (beta-cutoff).
+        Tiene traccia al massimo delle ultime 2 mosse killer per ciascun livello di profondità."""
+        if move[2]:  # Le catture sono già gestite prioritariamente dall'ordinamento statico
+            return
+        if depth not in self.killer_moves:
+            self.killer_moves[depth] = []
+        if move not in self.killer_moves[depth]:
+            self.killer_moves[depth].append(move)
+            # Manteniamo solo i 2 killer più recenti per questo livello
+            if len(self.killer_moves[depth]) > 2:
+                self.killer_moves[depth].pop(0)
+
 
 def sort_moves_by_capture(moves):
     return sorted(moves, key=lambda move: move[2], reverse=True)
 
-def make_key(state):
-    # Creaimo una chiave univoca per lo stato corrente immutabile per il dizionario
-    return (tuple(tuple(row) for row in state.board), state.to_move)
-
-def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, ctx):
+def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, ctx, current_hash=None):
     # Incrementa il contatore di nodi e controlla il tempo ogni 32 nodi
     ctx.tick()
 
-    key = make_key(state)
+    if current_hash is None:
+        current_hash = compute_initial_hash(game, state, root_player)
+        
+    # Scommenta questo assert per testare se l'hash incrementale è matematicamente perfetto (disattivato in prod per velocità)
+    # assert current_hash == compute_initial_hash(game, state, root_player)
+
+    key = current_hash
     tt_best_move = None
 
     if key in ctx.tt:
@@ -107,36 +162,58 @@ def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, c
     legal_moves = game.actions(state)
 
     if depth == 0 or game.is_terminal(state):
-        return evaluate_state(game, state, root_player), None
+        return evaluate_state(game, state, root_player, depth), None
 
     # Se non ci sono mosse, in Zola si e obbligati a PASSARE il turno.
     # Invece di fermarci e valutare subito lo stato (sbagliato), simuliamo
     # il passaggio del turno e continuiamo a calcolare per vedere cosa fara l'avversario.
     if not legal_moves:
         passed_state = game.pass_turn(state)
+        passed_hash = current_hash ^ ZOBRIST_TURN
         return alphabeta(
             game, passed_state, depth, alpha, beta,
-            not maximizing_player, root_player, ctx
+            not maximizing_player, root_player, ctx, passed_hash
         )
 
-    # Metti le catture prima per migliorare il pruning alpha-beta
-    legal_moves = sort_moves_by_capture(legal_moves)
+    # === ORDINAMENTO DELLE MOSSE (Move Ordering) ===
+    # Un ordinamento efficace accelera drammaticamente la potatura alpha-beta.
+    # Raccogliamo i killer salvati a questa specifica profondità per questa iterazione.
+    killers = ctx.killer_moves.get(depth, [])
 
-    if tt_best_move is not None and tt_best_move in legal_moves:
-        # if depth >= 2:
-        #     print(f"  [TT HINT] Metto mossa suggerita {tt_best_move} in cima alle mosse (profondità {depth})")
-        legal_moves.remove(tt_best_move)
-        legal_moves.insert(0, tt_best_move)
+    def move_score(m):
+        # 1. Priorità assoluta alla mossa consigliata dalla Transposition Table (TT)
+        if m == tt_best_move:
+            return 10000
+        # 2. Priorità alta alle mosse di cattura (migliorano subito il materiale)
+        if m[2]:  
+            return 1000
+        # 3. Priorità media alle mosse killer (mosse tranquille che hanno causato potature altrove)
+        if m in killers:
+            return 500 + killers.index(m)
+        # 4. Mosse ordinarie
+        return 0
+
+    legal_moves.sort(key=move_score, reverse=True)
 
     best_moves = []
+
+    mover_idx = 0 if maximizing_player else 1
+    captured_idx = 1 - mover_idx
 
     if maximizing_player:
         value = -math.inf
         for move in legal_moves:
+            (r1, c1), (r2, c2), is_capture = move
+            
+            child_hash = current_hash ^ ZOBRIST_TABLE[r1][c1][mover_idx]
+            if is_capture:
+                child_hash ^= ZOBRIST_TABLE[r2][c2][captured_idx]
+            child_hash ^= ZOBRIST_TABLE[r2][c2][mover_idx] ^ ZOBRIST_TURN
+            
             child_state = game.result(state, move)
             child_value, _ = alphabeta(
                 game, child_state, depth - 1,
-                alpha, beta, False, root_player, ctx
+                alpha, beta, False, root_player, ctx, child_hash
             )
 
             if child_value > value:
@@ -147,14 +224,22 @@ def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, c
 
             alpha = max(alpha, value)
             if alpha >= beta:
+                ctx.record_killer(depth, move)
                 break  # Potatura alpha-beta
     else:
         value = math.inf
         for move in legal_moves:
+            (r1, c1), (r2, c2), is_capture = move
+            
+            child_hash = current_hash ^ ZOBRIST_TABLE[r1][c1][mover_idx]
+            if is_capture:
+                child_hash ^= ZOBRIST_TABLE[r2][c2][captured_idx]
+            child_hash ^= ZOBRIST_TABLE[r2][c2][mover_idx] ^ ZOBRIST_TURN
+            
             child_state = game.result(state, move)
             child_value, _ = alphabeta(
                 game, child_state, depth - 1,
-                alpha, beta, True, root_player, ctx
+                alpha, beta, True, root_player, ctx, child_hash
             )
 
             if child_value < value:
@@ -165,6 +250,7 @@ def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, c
 
             beta = min(beta, value)
             if alpha >= beta:
+                ctx.record_killer(depth, move)
                 break  # Potatura alpha-beta
 
     # 1. Scegliamo la mossa migliore da salvare
@@ -199,13 +285,19 @@ def playerStrategy(game, state, timeout=3):
 
     deadline = time.time() + timeout * 0.9
     tt = {}
+    root_hash = compute_initial_hash(game, state, state.to_move)
     for depth in range(1, 100):  # Iterative deepening: esplora livelli crescenti
-        ctx = SearchContext(deadline, check_interval=32, tt=tt)
+        # IMPORTANTISSIMO: Resettiamo i killer ad ogni incremento di profondità del ciclo principale.
+        # Poiché 'depth' nell'albero indica la profondità rimanente (es. rami mancanti alle foglie),
+        # lo stesso numero di depth rappresenta posizioni scacchiere diverse a seconda della profondità massima.
+        # Resettando i killer evitiamo il bug dello "shift delle profondità" mantenendo i dati coerenti.
+        killers = {}  
+        ctx = SearchContext(deadline, check_interval=32, tt=tt, killers=killers)
         try:
             val, move = alphabeta(
                 game, state, depth,
                 -math.inf, math.inf,
-                True, state.to_move, ctx
+                True, state.to_move, ctx, root_hash
             )
 
             # Il livello e stato completato interamente: aggiorna la mossa migliore

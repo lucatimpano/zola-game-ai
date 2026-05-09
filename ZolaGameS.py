@@ -322,6 +322,7 @@ class ZolaGUI:
         self.root.configure(bg="white")
 
         self.title_label = tk.Label(
+            
             self.root,
             text="Zola - scacchiera 8x8",
             bg="white",

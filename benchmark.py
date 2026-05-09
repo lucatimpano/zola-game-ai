@@ -64,10 +64,7 @@ def run_one_game(game, red_strategy, blue_strategy, timeout, game_number, file):
     winner = game.winner(state)
     red_count  = state.count("Red")
     blue_count = state.count("Blue")
-    line = (f"  Partita {game_number:>3} — Vincitore: {winner or 'PAREGGIO':5}  "
-            f"(Red: {red_count} pedine, Blue: {blue_count} pedine, {move_count} mosse)")
-    log(line, file)
-    return winner
+    return winner, move_count, red_count, blue_count
 
 
 def main():
@@ -82,25 +79,60 @@ def main():
         header = [
             "=" * 60,
             f"  BENCHMARK ZOLA  —  {n_games} partite, timeout {timeout}s",
-            f"  Red  : playerExampleAlpha2 (depth 2 fisso)",
-            f"  Blue : AlphaBeta (iterative deepening)",
-            f"  Data : {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"  MyAlgo     : AlphaBeta (il tuo algoritmo avanzato)",
+            f"  Avversario : playerStrategy (avversario)",
+            f"  Data       : {time.strftime('%Y-%m-%d %H:%M:%S')}",
             "=" * 60,
         ]
         for line in header:
             log(line, f)
 
-        wins = {"Red": 0, "Blue": 0, None: 0}
+        wins = {"MyAlgo": 0, "Avversario": 0, None: 0}
         start_total = time.time()
 
         for i in range(1, n_games + 1):
-            # Alterna chi muove per primo per evitare vantaggi sistematici
-            first = "Red" if i % 2 == 1 else "Blue"
-            game = ZolaGame(size=8, first_player=first)
-            winner = run_one_game(
-                game, red_module.playerStrategy, blue_module.playerStrategy, timeout, i, f
+            if i % 2 == 1:
+                # Partite dispari: MyAlgo va per primo come Red
+                color_my   = "Red"
+                color_opp  = "Blue"
+                red_strat  = blue_module.playerStrategy
+                blue_strat = red_module.playerStrategy
+            else:
+                # Partite pari: Avversario va per primo come Red, MyAlgo secondo come Blue
+                color_my   = "Blue"
+                color_opp  = "Red"
+                red_strat  = red_module.playerStrategy
+                blue_strat = blue_module.playerStrategy
+
+            game = ZolaGame(size=8, first_player="Red")  # sempre Red per primo
+
+            winner, moves, red_c, blue_c = run_one_game(
+                game, red_strat, blue_strat, timeout, i, f
             )
-            wins[winner] = wins.get(winner, 0) + 1
+            
+            if winner == color_my:
+                win_name = "MyAlgo"
+                wins["MyAlgo"] += 1
+            elif winner == color_opp:
+                win_name = "Avversario"
+                wins["Avversario"] += 1
+            else:
+                win_name = "PAREGGIO"
+                wins[None] += 1
+                
+            # Determiniamo chi ha fatto la prima mossa
+            started_by = "MyAlgo" if color_my == "Red" else "Avversario"
+
+            # Stampa unicamente MyAlgo / Avversario, mascherando i colori interni
+            my_c = red_c if color_my == "Red" else blue_c
+            opp_c = blue_c if color_my == "Red" else red_c
+            
+            log(f"  Partita {i:>3} — Vincitore: {win_name:10} | Iniziata da: {started_by:10} | "
+                f"Pedine: {my_c} a {opp_c} in {moves} mosse", f)
+
+            # Stampa il punteggio parziale e forza la scrittura sul file
+            log(f"    [SCORE LIVE] MyAlgo: {wins['MyAlgo']} | Avversario: {wins['Avversario']} | Pareggi: {wins[None]}\n", f)
+            f.flush()
 
         elapsed = time.time() - start_total
 
@@ -109,10 +141,10 @@ def main():
             "=" * 60,
             "  RISULTATI FINALI",
             "=" * 60,
-            f"  Blue (AlphaBeta):          {wins['Blue']:>3} vittorie  "
-            f"({wins['Blue']/n_games*100:.1f}%)",
-            f"  Red  (Alpha2 depth-2):     {wins['Red']:>3} vittorie  "
-            f"({wins['Red']/n_games*100:.1f}%)",
+            f"  MyAlgo (AlphaBeta):        {wins['MyAlgo']:>3} vittorie  "
+            f"({wins['MyAlgo']/n_games*100:.1f}%)",
+            f"  Avversario:                {wins['Avversario']:>3} vittorie  "
+            f"({wins['Avversario']/n_games*100:.1f}%)",
             f"  Pareggi:                   {wins[None]:>3}",
             f"  Tempo totale:              {elapsed:.1f}s  "
             f"(~{elapsed/n_games:.1f}s per partita)",
