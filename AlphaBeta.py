@@ -23,10 +23,31 @@ def compute_initial_hash(game, state, root_player):
     return h
 # ----------------------------------------
 
+def _has_ally_on_line(board, r, c, player, size, distance_levels):
+    """Controlla se la pedina in (r,c) ha almeno un alleato su una linea retta
+    che la copre (cioè un alleato a livello >= il suo, visibile attraverso celle vuote).
+    Si interrompe al primo alleato trovato → O(8*N) nel caso peggiore per pedina."""
+    DIRECTIONS = ((-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1))
+    current_level = distance_levels[r][c]
+    for dr, dc in DIRECTIONS:
+        nr, nc = r + dr, c + dc
+        while 0 <= nr < size and 0 <= nc < size and board[nr][nc] is None:
+            nr += dr
+            nc += dc
+        if (0 <= nr < size and 0 <= nc < size
+                and board[nr][nc] == player
+                and distance_levels[nr][nc] >= current_level):
+            return True
+    return False
+
+
 def evaluate_state(game, state, root_player, depth):
     """Valuta lo stato dal punto di vista di root_player.
     Implementa la gestione del 'Distance-to-Mate' per risolvere il Paradosso dell'Orizzonte,
-    premiando le vittorie più vicine alla radice della ricerca e ritardando le sconfitte."""
+    premiando le vittorie più vicine alla radice della ricerca e ritardando le sconfitte.
+
+    OTTIMIZZAZIONE: tutto il calcolo (posizione, conteggio, copertura) è fuso in un
+    singolo loop O(N²) sulla board, evitando 3+ passaggi separati."""
     winner = game.winner(state)
     if winner == root_player:
         # Se vinciamo, più profondità rimanente (depth) c'è, più la vittoria è stata veloce.
@@ -37,25 +58,42 @@ def evaluate_state(game, state, root_player, depth):
         # Es: depth=2 (3 mosse) -> -10.002 > depth=4 (1 mossa) -> -10.004. Scegliamo di perdere il più tardi possibile!
         return -10_000 - depth # Sconfitta più lenta = punteggio 'meno peggio'
     opponent = game.opponent(root_player)
-    
-    root_count = state.count(root_player)
-    opponent_count = state.count(opponent)
 
-    # Bonus posizionale secondario (somma livelli)
-    root_pos = sum(
-        game.distance_levels[r][c]
-        for r in range(game.size) for c in range(game.size)
-        if state.board[r][c] == root_player
-    )
-    opponent_pos = sum(
-        game.distance_levels[r][c]
-        for r in range(game.size) for c in range(game.size)
-        if state.board[r][c] == opponent
-    )
+    # === SINGOLO LOOP: posizione + conteggio + copertura in un unico passaggio ===
+    board = state.board
+    size = game.size
+    dl = game.distance_levels
 
+    root_pos = 0
+    root_count = 0
+    root_coverage = 0
+    opponent_pos = 0
+    opponent_count = 0
+    opponent_coverage = 0
+
+    for r in range(size):
+        row = board[r]
+        dl_row = dl[r]
+        for c in range(size):
+            piece = row[c]
+            if piece is None:
+                continue
+            lv = dl_row[c]
+            if piece == root_player:
+                root_count += 1
+                root_pos += lv
+                if _has_ally_on_line(board, r, c, root_player, size, dl):
+                    root_coverage += 1
+            else:
+                opponent_count += 1
+                opponent_pos += lv
+                if _has_ally_on_line(board, r, c, opponent, size, dl):
+                    opponent_coverage += 1
+
+    # === CATTURE e HANGING PENALTY ===
     root_moves = game._actions_for_player(state, root_player)
     opponent_moves = game._actions_for_player(state, opponent)
-    
+
     root_captures = sum(1 for m in root_moves if m[2])
     opponent_captures = sum(1 for m in opponent_moves if m[2])
 
@@ -65,19 +103,20 @@ def evaluate_state(game, state, root_player, depth):
     for m in opponent_moves:
         if m[2]:
             opponent_captures_targets.add(m[1])
-            
+
     # La hanging_penalty conta quanti dei nostri pezzi l'avversario può catturare immediatamente.
     # Serve come radar a fine ricerca (depth == 0) per evitare mosse apparentemente vantaggiose
     # che però espongono i nostri pezzi a catture gratuite nel turno immediatamente successivo.
     hanging_penalty = len(opponent_captures_targets)
 
     # Il conteggio pedine domina sempre (x100), per non sacrificarle MAI.
-    # Posizione e catture sono hint secondari, mitigati dalla hanging_penalty.
+    # Posizione, catture e copertura sono hint secondari, mitigati dalla hanging_penalty.
     return (
         100 * (root_count - opponent_count)
         + 1 * (root_pos - opponent_pos)
         + 3 * (root_captures - opponent_captures)
-        - 15 * hanging_penalty  # Penalità calibrata per evitare suicidi posizionali
+        - 15 * hanging_penalty   # Penalità calibrata per evitare suicidi posizionali
+        + 3 * (root_coverage - opponent_coverage)  # Bonus rete di copertura / cecchini
     )
 
 class TimeoutError(Exception):
@@ -302,7 +341,7 @@ def playerStrategy(game, state, timeout=3):
 
             # Il livello e stato completato interamente: aggiorna la mossa migliore
             best_move = move
-            print(f"Livello {depth} completato ({ctx.nodes} nodi)")
+            print(f"Livello {depth} completato ({ctx.nodes} nodi) - Val: {val}")
 
             # Se abbiamo gia trovato una vittoria sicura, inutile andare oltre
             if move is not None and val >= 10_000:
@@ -311,7 +350,6 @@ def playerStrategy(game, state, timeout=3):
         except TimeoutError:
             print(f"Timeout a livello {depth} dopo {ctx.nodes} nodi, uso livello {depth - 1}")
             break
-
     return best_move
 
 
