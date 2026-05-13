@@ -64,6 +64,11 @@ def evaluate_state(game, state, root_player, depth):
     size = game.size
     dl = game.distance_levels
 
+    # La coverage (cecchini) è il calcolo più costoso: O(8*N) per pedina.
+    # La calcoliamo solo a depth >= 2, saltando le foglie più profonde (depth 0-1)
+    # dove la velocità è critica e la coverage aggiunge poco alla decisione.
+    compute_coverage = (depth >= 2)
+
     root_pos = 0
     root_count = 0
     root_coverage = 0
@@ -82,12 +87,12 @@ def evaluate_state(game, state, root_player, depth):
             if piece == root_player:
                 root_count += 1
                 root_pos += lv
-                if _has_ally_on_line(board, r, c, root_player, size, dl):
+                if compute_coverage and _has_ally_on_line(board, r, c, root_player, size, dl):
                     root_coverage += 1
             else:
                 opponent_count += 1
                 opponent_pos += lv
-                if _has_ally_on_line(board, r, c, opponent, size, dl):
+                if compute_coverage and _has_ally_on_line(board, r, c, opponent, size, dl):
                     opponent_coverage += 1
 
     # === CATTURE e HANGING PENALTY ===
