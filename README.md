@@ -22,5 +22,4 @@ python benchmark.py
 - `finalPlayer.py`: L'agente IA principale.
 - `ZolaGameS.py`: Logica del gioco e interfaccia grafica.
 - `benchmark.py`: Script per i test prestazionali.
-- `avversari/`: Cartella contenente altri agenti avversari.
 - `Zola.pdf`: Regolamento ufficiale del gioco.
