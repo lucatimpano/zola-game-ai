@@ -1,318 +1,334 @@
-import math
-import random
 import time
+import math
+from collections import defaultdict
 
-# --- ZOBRIST HASHING INITIALIZATION ---
-# Tabella 3D: [riga][colonna][pezzo]
-ZOBRIST_TABLE = [[[random.getrandbits(64) for _ in range(2)] for _ in range(8)] for _ in range(8)]
-ZOBRIST_TURN = random.getrandbits(64)
+# ──────────────────────────────────────────────────────────────────────────────
+# ZolaApex 400 IQ Edition - Pure Math & Speed
+# ──────────────────────────────────────────────────────────────────────────────
 
-def get_player_idx(piece, root_player):
-    return 0 if piece == root_player else 1
+EXACT = 0
+LOWERBOUND = 1
+UPPERBOUND = 2
 
-def compute_initial_hash(game, state, root_player):
-    h = 0
-    for r in range(game.size):
-        for c in range(game.size):
-            piece = state.board[r][c]
-            if piece is not None:
-                pidx = get_player_idx(piece, root_player)
-                h ^= ZOBRIST_TABLE[r][c][pidx]
-    if state.to_move != root_player:
-        h ^= ZOBRIST_TURN
-    return h
-# ----------------------------------------
+class TimeExpiredException(Exception): pass
 
-def evaluate_state(game, state, root_player, depth):
-    """Valuta lo stato dal punto di vista di root_player.
-    Implementa la gestione del 'Distance-to-Mate' per risolvere il Paradosso dell'Orizzonte,
-    premiando le vittorie più vicine alla radice della ricerca e ritardando le sconfitte."""
-    winner = game.winner(state)
-    if winner == root_player:
-        # Se vinciamo, più profondità rimanente (depth) c'è, più la vittoria è stata veloce.
-        # Es: depth=4 (1 mossa dalla radice) -> 10.004 > depth=2 (3 mosse dalla radice) -> 10.002
-        return 10_000 + depth  # Vittoria più veloce = punteggio più alto
-    if winner == game.opponent(root_player):
-        # Se perdiamo, vogliamo massimizzare il punteggio (avvicinarci a 0).
-        # Es: depth=2 (3 mosse) -> -10.002 > depth=4 (1 mossa) -> -10.004. Scegliamo di perdere il più tardi possibile!
-        return -10_000 - depth # Sconfitta più lenta = punteggio 'meno peggio'
-    opponent = game.opponent(root_player)
-    
-    root_count = state.count(root_player)
-    opponent_count = state.count(opponent)
+class ZolaApex:
+    __slots__ = ['game', 'deadline', 'nodes', 'tt', 'history', 'killers',
+                 'size', 'squares', 'sq_weights', 'W_MATERIAL', '_DELTA_MARGIN',
+                 '_game_actions', '_game_result', 'root_player']
 
-    # Bonus posizionale secondario (somma livelli)
-    root_pos = sum(
-        game.distance_levels[r][c]
-        for r in range(game.size) for c in range(game.size)
-        if state.board[r][c] == root_player
-    )
-    opponent_pos = sum(
-        game.distance_levels[r][c]
-        for r in range(game.size) for c in range(game.size)
-        if state.board[r][c] == opponent
-    )
+    LMR_MIN_DEPTH = 3
+    LMR_THRESHOLD = 4
 
-    root_moves = game._actions_for_player(state, root_player)
-    opponent_moves = game._actions_for_player(state, opponent)
-    
-    root_captures = sum(1 for m in root_moves if m[2])
-    opponent_captures = sum(1 for m in opponent_moves if m[2])
-
-    # === DIFESA TATTICA: Calcolo delle pedine "appese" (in pericolo immediato) ===
-    # m[1] è (r2, c2), ovvero la casella di destinazione (corrispondente a una nostra pedina catturata)
-    opponent_captures_targets = set()
-    for m in opponent_moves:
-        if m[2]:
-            opponent_captures_targets.add(m[1])
-            
-    # La hanging_penalty conta quanti dei nostri pezzi l'avversario può catturare immediatamente.
-    # Serve come radar a fine ricerca (depth == 0) per evitare mosse apparentemente vantaggiose
-    # che però espongono i nostri pezzi a catture gratuite nel turno immediatamente successivo.
-    hanging_penalty = len(opponent_captures_targets)
-
-    # Il conteggio pedine domina sempre (x100), per non sacrificarle MAI.
-    # Posizione e catture sono hint secondari, mitigati dalla hanging_penalty.
-    return (
-        100 * (root_count - opponent_count)
-        + 1 * (root_pos - opponent_pos)
-        + 3 * (root_captures - opponent_captures)
-        - 15 * hanging_penalty  # Penalità calibrata per evitare suicidi posizionali
-    )
-
-class TimeoutError(Exception):
-    pass
-
-
-class SearchContext:
-    """Tiene traccia del numero di nodi visitati e della deadline.
-    Controlla il tempo solo ogni N nodi (check_interval) invece che a ogni nodo,
-    riducendo il costo delle system call a time.time()."""
-
-    def __init__(self, deadline, check_interval=32, tt=None, killers=None):
-        self.deadline = deadline
-        self.check_interval = check_interval
+    def __init__(self, game, timeout=3.0, tt=None):
+        self.game = game
+        self.deadline = time.perf_counter() + timeout - 0.05
         self.nodes = 0
         self.tt = tt if tt is not None else {}
-        self.killer_moves = killers if killers is not None else {}
+        self.history = defaultdict(int)
+        self.killers = [[None, None] for _ in range(64)]
 
-    def tick(self):
-        """Va chiamato a ogni nodo. Controlla il tempo solo ogni check_interval nodi."""
+        self.size = getattr(game, 'size', 8)
+        self.squares = self.size * self.size
+        # Torna la tua geniale mappa dei pesi, ma iper-ottimizzata!
+        self.sq_weights = self._precompute_1d_weights()
+        self.W_MATERIAL = 100_000
+        self._DELTA_MARGIN = self.W_MATERIAL + 1000
+
+        self._game_actions = game.actions
+        self._game_result = game.result
+
+    def _precompute_1d_weights(self):
+        raw = {}
+        for r in range(self.size):
+            for c in range(self.size):
+                raw[(r, c)] = (2 * r - (self.size - 1)) ** 2 + (2 * c - (self.size - 1)) ** 2
+        ordered = sorted(set(raw.values()))
+        lv = {v: i + 1 for i, v in enumerate(ordered)}
+        weights_1d = [0] * self.squares
+        for r in range(self.size):
+            for c in range(self.size):
+                lvl = lv[raw[(r, c)]]
+                weights_1d[r * self.size + c] = 100_000 + (10 - lvl) * 35
+        return tuple(weights_1d) # Immutabile e veloce in RAM
+
+    def evaluate_flat(self, board_tuple, rem_depth):
+        """La tua valutazione originale: intoccabile e letale."""
+        score = 0
+        my_pieces = 0
+        opp_pieces = 0
+        pesi = self.sq_weights
+        rp = self.root_player
+
+        for i in range(self.squares):
+            p = board_tuple[i]
+            if p is None: continue
+            if p == rp:
+                score += pesi[i]
+                my_pieces += 1
+            else:
+                score -= pesi[i]
+                opp_pieces += 1
+
+        if opp_pieces == 0: return 10_000_000 + rem_depth * 1000
+        if my_pieces == 0: return -10_000_000 - rem_depth * 1000
+        return score
+
+    def _order(self, moves, depth, tt_move):
+        """Move Ordering vettorializzato in C tramite Tuple. Niente overhead."""
+        d = depth if depth < 63 else 63
+        k0, k1 = self.killers[d]
+        pesi = self.sq_weights
+        size = self.size
+        hist_get = self.history.get
+
+        scored = [(
+            3_000_000 if m == tt_move else
+            2_000_000 + pesi[m[1][0] * size + m[1][1]] if m[2] else
+            1_500_000 if m == k0 else
+            1_400_000 if m == k1 else
+            hist_get(m, 0), m
+        ) for m in moves]
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [item[1] for item in scored]
+
+    def _store_killer(self, move, depth):
+        if move[2]: return
+        d = depth if depth < 63 else 63
+        kd = self.killers[d]
+        if move != kd[0]:
+            kd[1] = kd[0]
+            kd[0] = move
+
+    def _quiesce(self, state, alpha, beta, maximizing, qdepth):
         self.nodes += 1
-        if self.nodes % self.check_interval == 0:
-            if time.time() >= self.deadline:
-                raise TimeoutError()
+        if self.nodes & 255 == 0 and time.perf_counter() > self.deadline:
+            raise TimeExpiredException()
 
-    def record_killer(self, depth, move):
-        """Salva una mossa non catturante che ha causato una potatura (beta-cutoff).
-        Tiene traccia al massimo delle ultime 2 mosse killer per ciascun livello di profondità."""
-        if move[2]:  # Le catture sono già gestite prioritariamente dall'ordinamento statico
-            return
-        if depth not in self.killer_moves:
-            self.killer_moves[depth] = []
-        if move not in self.killer_moves[depth]:
-            self.killer_moves[depth].append(move)
-            # Manteniamo solo i 2 killer più recenti per questo livello
-            if len(self.killer_moves[depth]) > 2:
-                self.killer_moves[depth].pop(0)
+        # Generatore inline C-Optimized
+        board_tuple = tuple(cell for row in state.board for cell in row)
+        stand_pat = self.evaluate_flat(board_tuple, qdepth)
 
+        if abs(stand_pat) > 9_000_000: return stand_pat
 
-def sort_moves_by_capture(moves):
-    return sorted(moves, key=lambda move: move[2], reverse=True)
+        if maximizing:
+            if stand_pat >= beta: return beta
+            if stand_pat + self._DELTA_MARGIN < alpha: return stand_pat
+            if stand_pat > alpha: alpha = stand_pat
+        else:
+            if stand_pat <= alpha: return alpha
+            if stand_pat - self._DELTA_MARGIN > beta: return stand_pat
+            if stand_pat < beta: beta = stand_pat
 
-def alphabeta(game, state, depth, alpha, beta, maximizing_player, root_player, ctx, current_hash=None):
-    # Incrementa il contatore di nodi e controlla il tempo ogni 32 nodi
-    ctx.tick()
+        captures = [m for m in self._game_actions(state) if m[2]]
+        if not captures: return stand_pat
 
-    if current_hash is None:
-        current_hash = compute_initial_hash(game, state, root_player)
-        
-    # Scommenta questo assert per testare se l'hash incrementale è matematicamente perfetto (disattivato in prod per velocità)
-    # assert current_hash == compute_initial_hash(game, state, root_player)
+        pesi = self.sq_weights
+        size = self.size
+        captures.sort(key=lambda m: pesi[m[1][0] * size + m[1][1]], reverse=True)
+        res_func = self._game_result
 
-    key = current_hash
-    tt_best_move = None
+        for m in captures:
+            child = res_func(state, m)
+            if maximizing:
+                val = self._quiesce(child, alpha, beta, False, qdepth - 1)
+                if val > stand_pat: stand_pat = val
+                if stand_pat > alpha: alpha = stand_pat
+                if alpha >= beta: break
+            else:
+                val = self._quiesce(child, alpha, beta, True, qdepth - 1)
+                if val < stand_pat: stand_pat = val
+                if stand_pat < beta: beta = stand_pat
+                if alpha >= beta: break
 
-    if key in ctx.tt:
-        entry = ctx.tt[key]
-        tt_best_move = entry.get("best_move")
-        
-        # Possiamo usare il valore memorizzato solo se la ricerca passata
-        # era profonda almeno quanto quella che stiamo effettuando ora.
-        if entry["depth"] >= depth:
-            if entry["flag"] == "EXACT":
-                # if depth >= 2:
-                #     print(f"  [TT CUT] Trovato valore EXACT per profondità {depth} (salvati {entry['depth']} livelli di ricerca)")
-                return entry["value"], entry["best_move"]
-            elif entry["flag"] == "LOWER":
-                alpha = max(alpha, entry["value"])
-            elif entry["flag"] == "UPPER":
-                beta = min(beta, entry["value"])
-            
-            # Se i limiti si incrociano, facciamo un taglio immediato
-            if alpha >= beta:
-                # if depth >= 2:
-                #     print(f"  [TT CUT] Taglio Alpha-Beta tramite limiti LOWER/UPPER a profondità {depth}!")
-                return entry["value"], entry["best_move"]
+        return stand_pat
 
-    # Salviamo i limiti reali (dopo che la TT li ha eventualmente ristretti)
-    alpha_post_tt = alpha
-    beta_post_tt = beta
+    def _ab(self, state, depth, alpha, beta, maximizing):
+        self.nodes += 1
+        if self.nodes & 255 == 0 and time.perf_counter() > self.deadline:
+            raise TimeExpiredException()
 
-    legal_moves = game.actions(state)
+        board_tuple = tuple(cell for row in state.board for cell in row)
+        h = (board_tuple, state.to_move)
 
-    if depth == 0 or game.is_terminal(state):
-        return evaluate_state(game, state, root_player, depth), None
+        alpha_orig = alpha
+        beta_orig = beta
+        tt_move = None
 
-    # Se non ci sono mosse, in Zola si e obbligati a PASSARE il turno.
-    # Invece di fermarci e valutare subito lo stato (sbagliato), simuliamo
-    # il passaggio del turno e continuiamo a calcolare per vedere cosa fara l'avversario.
-    if not legal_moves:
-        passed_state = game.pass_turn(state)
-        passed_hash = current_hash ^ ZOBRIST_TURN
-        return alphabeta(
-            game, passed_state, depth, alpha, beta,
-            not maximizing_player, root_player, ctx, passed_hash
-        )
+        tt_entry = self.tt.get(h)
+        if tt_entry:
+            td, tf, tv, tm = tt_entry
+            tt_move = tm
+            if td >= depth:
+                if tf == EXACT: return tv, tm
+                elif tf == LOWERBOUND and tv > alpha: alpha = tv
+                elif tf == UPPERBOUND and tv < beta: beta = tv
+                if alpha >= beta: return tv, tm
 
-    # === ORDINAMENTO DELLE MOSSE (Move Ordering) ===
-    # Un ordinamento efficace accelera drammaticamente la potatura alpha-beta.
-    # Raccogliamo i killer salvati a questa specifica profondità per questa iterazione.
-    killers = ctx.killer_moves.get(depth, [])
+        static_eval = self.evaluate_flat(board_tuple, depth)
+        if abs(static_eval) > 9_000_000: return static_eval, None
 
-    def move_score(m):
-        # 1. Priorità assoluta alla mossa consigliata dalla Transposition Table (TT)
-        if m == tt_best_move:
-            return 10000
-        # 2. Priorità alta alle mosse di cattura (migliorano subito il materiale)
-        if m[2]:  
-            return 1000
-        # 3. Priorità media alle mosse killer (mosse tranquille che hanno causato potature altrove)
-        if m in killers:
-            return 500 + killers.index(m)
-        # 4. Mosse ordinarie
-        return 0
+        legal = self._game_actions(state)
+        if not legal: return static_eval, None
 
-    legal_moves.sort(key=move_score, reverse=True)
+        if depth <= 0:
+            return self._quiesce(state, alpha, beta, maximizing, 0), None
 
-    best_moves = []
+        # Static Null Move
+        if depth < 3:
+            margin = 250 * depth
+            if maximizing and static_eval - margin >= beta: return static_eval, None
+            if not maximizing and static_eval + margin <= alpha: return static_eval, None
 
-    mover_idx = 0 if maximizing_player else 1
-    captured_idx = 1 - mover_idx
+        # Internal Iterative Deepening (IID) 400 IQ
+        if depth >= 4 and not tt_move:
+            self._ab(state, depth - 2, alpha, beta, maximizing)
+            if h in self.tt: tt_move = self.tt[h][3]
 
-    if maximizing_player:
-        value = -math.inf
-        for move in legal_moves:
-            (r1, c1), (r2, c2), is_capture = move
-            
-            child_hash = current_hash ^ ZOBRIST_TABLE[r1][c1][mover_idx]
-            if is_capture:
-                child_hash ^= ZOBRIST_TABLE[r2][c2][captured_idx]
-            child_hash ^= ZOBRIST_TABLE[r2][c2][mover_idx] ^ ZOBRIST_TURN
-            
-            child_state = game.result(state, move)
-            child_value, _ = alphabeta(
-                game, child_state, depth - 1,
-                alpha, beta, False, root_player, ctx, child_hash
-            )
+        ordered = self._order(legal, depth, tt_move)
+        best_move = ordered[0]
+        pv_node = True
 
-            if child_value > value:
-                value = child_value
-                best_moves = [move]
-            elif child_value == value:
-                best_moves.append(move)
+        res_func = self._game_result
 
-            alpha = max(alpha, value)
-            if alpha >= beta:
-                ctx.record_killer(depth, move)
-                break  # Potatura alpha-beta
-    else:
-        value = math.inf
-        for move in legal_moves:
-            (r1, c1), (r2, c2), is_capture = move
-            
-            child_hash = current_hash ^ ZOBRIST_TABLE[r1][c1][mover_idx]
-            if is_capture:
-                child_hash ^= ZOBRIST_TABLE[r2][c2][captured_idx]
-            child_hash ^= ZOBRIST_TABLE[r2][c2][mover_idx] ^ ZOBRIST_TURN
-            
-            child_state = game.result(state, move)
-            child_value, _ = alphabeta(
-                game, child_state, depth - 1,
-                alpha, beta, True, root_player, ctx, child_hash
-            )
+        if maximizing:
+            best_val = -math.inf
+            for i, move in enumerate(ordered):
+                child = res_func(state, move)
 
-            if child_value < value:
-                value = child_value
-                best_moves = [move]
-            elif child_value == value:
-                best_moves.append(move)
+                reduction = 0
+                if depth >= self.LMR_MIN_DEPTH and i >= self.LMR_THRESHOLD and not move[2] and move != tt_move:
+                    reduction = 1 + (1 if i >= 8 else 0)
 
-            beta = min(beta, value)
-            if alpha >= beta:
-                ctx.record_killer(depth, move)
-                break  # Potatura alpha-beta
+                # NegaScout/PVS Applicato a Minimax
+                if pv_node:
+                    val, _ = self._ab(child, depth - 1, alpha, beta, False)
+                    pv_node = False
+                else:
+                    val, _ = self._ab(child, depth - 1 - reduction, alpha, alpha + 1, False)
+                    if val > alpha and reduction > 0:
+                        val, _ = self._ab(child, depth - 1, alpha, alpha + 1, False)
+                    if alpha < val < beta:
+                        val, _ = self._ab(child, depth - 1, alpha, beta, False)
 
-    # 1. Scegliamo la mossa migliore da salvare
-    best_move = random.choice(best_moves) if best_moves else None
+                if val > best_val:
+                    best_val = val
+                    best_move = move
+                if best_val > alpha: alpha = best_val
 
-    # 2. Determiniamo il flag corretto confrontando con i limiti post-TT
-    if value <= alpha_post_tt:
-        flag = "UPPER"
-    elif value >= beta_post_tt:
-        flag = "LOWER"
-    else:
-        flag = "EXACT"
+                if alpha >= beta:
+                    self._store_killer(move, depth)
+                    if not move[2]: self.history[move] += depth * depth
+                    break
 
-    # 3. Salviamo l'entry nella tabella
-    ctx.tt[key] = {
-        "value": value,
-        "depth": depth,
-        "flag": flag,
-        "best_move": best_move
-    }
+            tf = EXACT if (alpha_orig < best_val < beta_orig) else (LOWERBOUND if best_val >= beta_orig else UPPERBOUND)
+            self.tt[h] = (depth, tf, best_val, best_move)
+            return best_val, best_move
 
-    return value, best_move
+        else:
+            best_val = math.inf
+            for i, move in enumerate(ordered):
+                child = res_func(state, move)
 
+                reduction = 0
+                if depth >= self.LMR_MIN_DEPTH and i >= self.LMR_THRESHOLD and not move[2] and move != tt_move:
+                    reduction = 1 + (1 if i >= 8 else 0)
+
+                if pv_node:
+                    val, _ = self._ab(child, depth - 1, alpha, beta, True)
+                    pv_node = False
+                else:
+                    val, _ = self._ab(child, depth - 1 - reduction, beta - 1, beta, True)
+                    if val < beta and reduction > 0:
+                        val, _ = self._ab(child, depth - 1, beta - 1, beta, True)
+                    if alpha < val < beta:
+                        val, _ = self._ab(child, depth - 1, alpha, beta, True)
+
+                if val < best_val:
+                    best_val = val
+                    best_move = move
+                if best_val < beta: beta = best_val
+
+                if alpha >= beta:
+                    self._store_killer(move, depth)
+                    if not move[2]: self.history[move] += depth * depth
+                    break
+
+            tf = EXACT if (alpha_orig < best_val < beta_orig) else (LOWERBOUND if best_val >= beta_orig else UPPERBOUND)
+            self.tt[h] = (depth, tf, best_val, best_move)
+            return best_val, best_move
+
+    def search(self, state):
+        self.root_player = state.to_move
+        legal = self._game_actions(state)
+        if not legal: return None
+
+        best_move = sorted(legal, key=lambda m: 1 if m[2] else 0, reverse=True)[0]
+        depth = 1
+        best_val_iter = -math.inf
+
+        try:
+            while True:
+                # Aspiration Windows
+                if depth >= 3 and abs(best_val_iter) < 9_000_000:
+                    delta = 2000
+                    alpha = best_val_iter - delta
+                    beta = best_val_iter + delta
+                else:
+                    delta = math.inf
+                    alpha = -math.inf
+                    beta = math.inf
+
+                while True:
+                    root_ordered = self._order(legal, depth, best_move)
+                    current_best_val = -math.inf
+                    current_best_move = root_ordered[0]
+
+                    for i, move in enumerate(root_ordered):
+                        self.nodes += 1
+                        if self.nodes & 255 == 0 and time.perf_counter() > self.deadline:
+                            raise TimeExpiredException()
+
+                        child = self._game_result(state, move)
+
+                        if i == 0:
+                            v, _ = self._ab(child, depth - 1, alpha, beta, False)
+                        else:
+                            v, _ = self._ab(child, depth - 1, alpha, alpha + 1, False)
+                            if alpha < v < beta:
+                                v, _ = self._ab(child, depth - 1, alpha, beta, False)
+
+                        if v > current_best_val:
+                            current_best_val = v
+                            current_best_move = move
+
+                        if current_best_val > alpha: alpha = current_best_val
+
+                    if current_best_val <= alpha - delta + 1:
+                        delta *= 4
+                        alpha = best_val_iter - delta
+                    elif current_best_val >= beta + delta - 1:
+                        delta *= 4
+                        beta = best_val_iter + delta
+                    else:
+                        break
+
+                best_val_iter = current_best_val
+                best_move = current_best_move
+                depth += 1
+
+                if depth % 4 == 0:
+                    for k in self.history: self.history[k] >>= 1
+
+        except TimeExpiredException:
+            pass
+
+        return best_move
 
 def playerStrategy(game, state, timeout=3):
-    """Iterative deepening alpha-beta con gestione del tempo tramite SearchContext."""
-    legal_moves = game.actions(state)
-    if not legal_moves:
-        return None
+    if not hasattr(playerStrategy, "tt_cache"): playerStrategy.tt_cache = {}
+    if len(playerStrategy.tt_cache) > 2_500_000: playerStrategy.tt_cache.clear()
 
-    best_move = random.choice(legal_moves)  # Mossa di default in caso di timeout immediato
-
-    deadline = time.time() + timeout * 0.9
-    tt = {}
-    root_hash = compute_initial_hash(game, state, state.to_move)
-    for depth in range(1, 100):  # Iterative deepening: esplora livelli crescenti
-        # IMPORTANTISSIMO: Resettiamo i killer ad ogni incremento di profondità del ciclo principale.
-        # Poiché 'depth' nell'albero indica la profondità rimanente (es. rami mancanti alle foglie),
-        # lo stesso numero di depth rappresenta posizioni scacchiere diverse a seconda della profondità massima.
-        # Resettando i killer evitiamo il bug dello "shift delle profondità" mantenendo i dati coerenti.
-        killers = {}  
-        ctx = SearchContext(deadline, check_interval=32, tt=tt, killers=killers)
-        try:
-            val, move = alphabeta(
-                game, state, depth,
-                -math.inf, math.inf,
-                True, state.to_move, ctx, root_hash
-            )
-
-            # Il livello e stato completato interamente: aggiorna la mossa migliore
-            best_move = move
-            print(f"Livello {depth} completato ({ctx.nodes} nodi)")
-
-            # Se abbiamo gia trovato una vittoria sicura, inutile andare oltre
-            if move is not None and val >= 10_000:
-                break
-
-        except TimeoutError:
-            print(f"Timeout a livello {depth} dopo {ctx.nodes} nodi, uso livello {depth - 1}")
-            break
-    print(f"Livello {depth} completato ({ctx.nodes} nodi)")
-    return best_move
-
-
-    
+    engine = ZolaApex(game, timeout=timeout, tt=playerStrategy.tt_cache)
+    return engine.search(state)

@@ -1,26 +1,26 @@
 # Zola Game AI
 
-Questo repository contiene l'implementazione di diversi agenti di intelligenza artificiale per il gioco Zola.
+Questo repository contiene l'implementazione del gioco Zola e diversi agenti di intelligenza artificiale.
 
-## Algoritmi inclusi
-- **Alpha-Beta Pruning**: Ricerca ottimale con potatura per migliorare le prestazioni.
-- **MCTS (Monte Carlo Tree Search)**: Algoritmo probabilistico per la ricerca dell'azione migliore.
-- **Random Player**: Un giocatore semplice che effettua mosse casuali per test e benchmark.
+## File Principale
+Il nostro file principale è `finalPlayer.py`.
 
-## Contenuto del repository
-- `ZolaGameS.py`: Definizione principale del gioco e delle sue regole.
-- `AlphaBeta.py` & `mcts.py`: Implementazioni degli algoritmi di ricerca.
-- `benchmark.py`: Script per confrontare le prestazioni dei diversi giocatori.
-
-## Installazione
-Assicurati di avere Python installato. Puoi creare un ambiente virtuale e installare le dipendenze (se presenti):
+## Come Avviare
+### Partita con Interfaccia Grafica (UI)
+Per avviare una partita con la UI, esegui il file `ZolaGameS.py`:
 ```bash
-python -m venv .venv
-source .venv/bin/activate
+python ZolaGameS.py
 ```
 
-## Utilizzo
-Per avviare un benchmark tra i giocatori:
+### Benchmark
+Per eseguire i benchmark tra le AI, usa il file `benchmark.py`:
 ```bash
 python benchmark.py
 ```
+
+## Struttura del Repository
+- `finalPlayer.py`: L'agente IA principale.
+- `ZolaGameS.py`: Logica del gioco e interfaccia grafica.
+- `benchmark.py`: Script per i test prestazionali.
+- `avversari/`: Cartella contenente altri agenti avversari.
+- `Zola.pdf`: Regolamento ufficiale del gioco.

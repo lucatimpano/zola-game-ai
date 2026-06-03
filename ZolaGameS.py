@@ -9,11 +9,12 @@ import time
 # #######################
 import playerExampleRandom as playerBmodule
 import playerExampleAlpha2 as playerRmodule
-import AlphaBeta as alphabeta_module
+import finalPlayer
 import Avversario as avversario
 # #######################
 
 class Game:
+    
     """Classe astratta per giochi a due giocatori."""
 
     def actions(self, state):
@@ -653,7 +654,7 @@ class ZolaGUI:
 
         if self.player_types[current_player] == "ai":
             if current_player == "Blue":
-                strategy = alphabeta_module.playerStrategy
+                strategy = finalPlayer.playerStrategy
             else:
                 strategy = avversario.playerStrategy
             future = self.executor.submit(strategy, self.game, state, self.time_out)
