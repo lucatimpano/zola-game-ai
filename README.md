@@ -1,29 +1,36 @@
 # Zola Game AI
 
-Questo repository contiene l'implementazione del gioco Zola e diversi agenti di intelligenza artificiale.
+This repository contains the implementation of the Zola game and various artificial intelligence agents. This is an academic project developed for the **Artificial Intelligence** course, designed for a tournament competition among students.
 
-## File Principale
-Il nostro file principale è `finalPlayer.py`.
+## Main File
+Our main agent is implemented in `finalPlayer.py`.
 
-## Come Avviare
-### Partita con Interfaccia Grafica (UI)
-Per avviare una partita con la UI, esegui il file `ZolaGameS.py`:
+## How to Run
+### Graphical User Interface (GUI)
+To start a game with the UI, run `ZolaGameS.py`:
 ```bash
 python ZolaGameS.py
 ```
 
-### Benchmark
-Per eseguire i benchmark tra le AI, usa il file `benchmark.py`:
+### Benchmarks
+To run performance tests and compare different agents, use `benchmark.py`:
 ```bash
 python benchmark.py
 ```
 
-## Struttura del Repository
-- `finalPlayer.py`: L'agente IA principale basato su Alpha-Beta Pruning.
-- `ZolaGameS.py`: Logica del gioco e interfaccia grafica.
-- `benchmark.py`: Script per i test prestazionali e il confronto tra agenti.
-- `Avversario.py`: Contiene l'agente utilizzato come avversario nei benchmark e nella UI. È possibile che contenga lo stesso codice dell'algoritmo principale o una versione differente; può essere modificato per testare diverse strategie contro `finalPlayer`.
-- `Zola.pdf`: Regolamento ufficiale del gioco Zola.
+## Repository Structure
+- `finalPlayer.py`: The primary AI agent. It uses an **Alpha-Beta Pruning** algorithm enhanced with several advanced techniques:
+    - **Iterative Deepening**: Explores increasing depths to manage time constraints effectively.
+    - **Transposition Table & Zobrist Hashing**: Stores previously evaluated states to avoid redundant calculations.
+    - **Move Ordering**: Prioritizes moves from the transposition table, captures, and "killer moves" (moves that caused pruning in other branches) to accelerate search.
+    - **Heuristic Evaluation**: A sophisticated scoring function that considers material advantage, piece positioning (distance from center), available captures, and protection of vulnerable pieces ("hanging" pieces).
+- `ZolaGameS.py`: Main game logic and graphical interface.
+- `benchmark.py`: Script for performance testing and agent comparison.
+- `Avversario.py`: Contains the agent used as an opponent in benchmarks and the UI. It can be configured with the same or different logic to test strategies against `finalPlayer`.
+- `Zola.pdf`: Official rules of the Zola game.
 
-## Note
-Tutte le strategie possono essere modificate e testate tramite gli script di benchmark per valutare l'efficacia delle diverse euristiche.
+## Tournament Context
+This project was developed as part of a university course to compete in a Zola tournament. The `finalPlayer.py` agent is optimized for competitive play, balancing search depth and tactical evaluation to defeat other student-developed agents.
+
+## Notes
+All strategies can be modified and tested using the benchmark script to evaluate the effectiveness of different heuristics and search parameters.
